@@ -178,12 +178,12 @@
 
     // ===== マスターデータ（既存の貢献度データを流用） =====
     const ELEMENT_MAP = {
-        fire:  { name: '火属性 (水有利)', color: '#ef4444', label: '火' },
-        water: { name: '水属性 (土有利)', color: '#3b82f6', label: '水' },
-        earth: { name: '土属性 (風有利)', color: '#d97706', label: '土' },
-        wind:  { name: '風属性 (火有利)', color: '#10b981', label: '風' },
-        light: { name: '光属性 (闇有利)', color: '#eab308', label: '光' },
-        dark:  { name: '闇属性 (光有利)', color: '#a855f7', label: '闇' }
+        fire:  { name: '火有利', color: '#ef4444', label: '火' },
+        water: { name: '水有利', color: '#3b82f6', label: '水' },
+        earth: { name: '土有利', color: '#d97706', label: '土' },
+        wind:  { name: '風有利', color: '#10b981', label: '風' },
+        light: { name: '光有利', color: '#eab308', label: '光' },
+        dark:  { name: '闇有利', color: '#a855f7', label: '闇' }
     };
 
     // 既存のHELL_INFOをベースに拡張
@@ -256,6 +256,9 @@
 
     let state = loadState();
     state.activeLogId = state.activeLogId || state.logs[0].id;
+
+    // 今日フェーズ（レンダリング間で保持）
+    let todayPhase = 'b3'; // デフォルト: 本戦3日目
 
     // モーダル・アコーディオン状態（レンダリング間で保持）
     let isModalOpen = false;
@@ -409,6 +412,179 @@
             extraChunk, chunkShort, chunkSurplus, clampSurplus,
             expRunsNeeded, totalSec, hourlyContrib, sim250
         };
+    }
+
+    // ===== タイムライン計算 =====
+    // 本戦の解禁スケジュール: 1日目〜150HELL / 2日目〜200HELL / 3〜4日目全解禁
+    const PHASE_UNLOCK = {
+        b1: 'h150',  // 本戦1日目: 150HELLまで
+        b2: 'h200',  // 本戦2日目: 200HELLまで
+        b3: null,    // 本戦3日目: 全解禁
+        b4: null     // 本戦4日目: 全解禁
+    };
+
+    // 本戦の各日に使える最大HELL（mainHell設定に合わせて調整）
+    function getPhaseHell(phaseKey, mainHell) {
+        const hellOrder = ['h90','h95','h100','h150','h200','h250'];
+        const unlock = PHASE_UNLOCK[phaseKey]; // nullなら全解禁
+        if (!unlock) {
+            // 全解禁: mainHell設定をそのまま使う
+            return mainHell === 'mix' ? 'h200' : mainHell; // mixは200/250両方使うが代表はh200
+        }
+        // 解禁上限とmainHellの低い方
+        const unlockIdx = hellOrder.indexOf(unlock);
+        const mainIdx   = hellOrder.indexOf(mainHell === 'mix' ? 'h200' : mainHell);
+        return hellOrder[Math.min(unlockIdx, mainIdx)];
+    }
+
+    function calcTimeline(s) {
+        const hellMap = {};
+        HELL_INFO.forEach(h => { hellMap[h.key] = h; });
+        const target = Number(s.targetContrib) || 0;
+
+        // 各フェーズの1日あたり周回数を、各フェーズ末時点での消費を追跡
+        // 状態: 累計貢献度・所持通常肉・所持デカ肉
+        let cumContrib = Number(s.currentContrib) || 0;
+        let chunk      = Number(s.currentChunk) || 0;
+        let clamp      = Number(s.currentClamp) || 0;
+
+        const deliveryPerDay = s.dailyDelivery ? DAILY_DELIVERY.chunkCost : 0;
+        const deliveryClampPerDay = s.dailyDelivery ? DAILY_DELIVERY.clampGain : 0;
+
+        // 極星器掘り（予選/インターバルに分散: 均等割り）
+        const kansenHell = hellMap[s.kansenHell] || hellMap['h90'];
+        const kansenRuns = Number(s.kansenRuns) || 0;
+        const kansenRunsPerDay = kansenRuns > 0 ? Math.ceil(kansenRuns / 3) : 0; // 予選2日+インターバル1日の3日間
+        const kansenChunkPerDay = kansenHell.meatCost * kansenRunsPerDay;
+        const kansenContribPerDay = kansenHell.contribution * kansenRunsPerDay;
+        const kansenClampPerDay = (s.kansenHell === 'h90' || s.kansenHell === 'h95')
+            ? Math.floor(kansenRunsPerDay * 0.3) : 0;
+
+        // 本戦各フェーズで何周できるか（残り目標貢献度から逆算）
+        // まず事前行動後の残り貢献度を推定
+        const prePhases = ['pre1','pre2','interval'];
+        const battlePhases = ['b1','b2','b3','b4'];
+
+        const phases = [
+            { key: 'pre1',     label: '予選 1日目',    days: 1 },
+            { key: 'pre2',     label: '予選 2日目',    days: 1 },
+            { key: 'interval', label: 'インターバル',   days: 1 },
+            { key: 'b1',       label: '本戦 1日目',    days: 1 },
+            { key: 'b2',       label: '本戦 2日目',    days: 1 },
+            { key: 'b3',       label: '本戦 3日目',    days: 1 },
+            { key: 'b4',       label: '本戦 4日目',    days: 1 },
+        ];
+
+        // 本戦残り目標貢献度（事前行動分を引いた仮算出）
+        const totalPreContrib = kansenContribPerDay * 3;
+        const totalDeliveryContrib = s.dailyDelivery ? DAILY_DELIVERY.contrib * Number(s.deliveryDays) : 0;
+        const battleRemaining = Math.max(0, target - cumContrib - totalPreContrib - totalDeliveryContrib);
+
+        // 本戦各日の目標周回数を、解禁制限と主軸難易度から計算
+        // b1:150HELL / b2:200HELL / b3〜b4:主軸
+        function getBattleDayContrib(phaseKey) {
+            const hell = getPhaseHell(phaseKey, s.mainHell);
+            return hellMap[hell] ? hellMap[hell].contribution : 0;
+        }
+
+        // 残り目標を4日間に解禁スケジュールに基づき配分
+        // b1・b2は解禁上限の難易度で何周が必要か、b3〜b4で残りを消化
+        const b1contrib = getBattleDayContrib('b1');
+        const b2contrib = getBattleDayContrib('b2');
+        const b34hell   = s.mainHell === 'mix' ? 'mix' : (getPhaseHell('b3', s.mainHell));
+        const b34contrib = hellMap[b34hell] ? hellMap[b34hell].contribution : (hellMap['h200'].contribution);
+
+        // 均等割り目標（1日あたり）: b1はb1contrib換算、b2はb2contrib換算で日割り
+        // 実際はユーザーが自由に周回するので「目標として何周すれば目標貢献度に到達できるか」を逆算
+        const totalBattleContribPerPhase = battleRemaining / 4;
+        function runsForPhase(phaseKey) {
+            const hk = getPhaseHell(phaseKey, s.mainHell);
+            const c  = hellMap[hk] ? hellMap[hk].contribution : 1;
+            return Math.ceil(totalBattleContribPerPhase / c);
+        }
+
+        const timeline = [];
+        let chunkShortWarning = false;
+        let clampShortWarning = false;
+
+        phases.forEach(function(phase) {
+            const isPre = ['pre1','pre2'].includes(phase.key);
+            const isInterval = phase.key === 'interval';
+            const isBattle = battlePhases.includes(phase.key);
+
+            let phaseContrib = 0;
+            let phaseChunkCost = 0;
+            let phaseClampCost = 0;
+            let phaseClampGain = 0;
+            let targetRuns = 0;
+            let phaseHellName = '';
+
+            if (isPre || isInterval) {
+                // 予選・インターバル: 極星器掘り
+                phaseContrib   = kansenContribPerDay;
+                phaseChunkCost = kansenChunkPerDay;
+                phaseClampGain = kansenClampPerDay;
+                if (s.dailyDelivery) {
+                    phaseChunkCost += deliveryPerDay;
+                    phaseClampGain += deliveryClampPerDay;
+                }
+                targetRuns   = kansenRunsPerDay;
+                phaseHellName = kansenHell.name + ' (極星器掘り)';
+            } else {
+                // 本戦: 解禁制限に合わせた難易度
+                const hk = getPhaseHell(phase.key, s.mainHell);
+                const h  = hellMap[hk];
+                targetRuns = runsForPhase(phase.key);
+                phaseContrib   = h ? h.contribution * targetRuns : 0;
+                // mix時: b3〜4は250HELLも含む
+                if (s.mainHell === 'mix' && !PHASE_UNLOCK[phase.key]) {
+                    const mixRatio = Number(s.mixRatio) / 100;
+                    const runs200 = Math.ceil(targetRuns * mixRatio);
+                    const runs250 = targetRuns - runs200;
+                    phaseChunkCost = hellMap['h200'].meatCost * runs200;
+                    phaseClampCost = hellMap['h250'].meatCost * runs250;
+                    phaseContrib   = hellMap['h200'].contribution * runs200 + hellMap['h250'].contribution * runs250;
+                } else if (h && h.isSpecialMeat) {
+                    phaseClampCost = h.meatCost * targetRuns;
+                } else if (h) {
+                    phaseChunkCost = h.meatCost * targetRuns;
+                }
+                phaseHellName = h ? h.name : '';
+                if (s.dailyDelivery && isBattle) {
+                    phaseChunkCost += deliveryPerDay;
+                    phaseClampGain += deliveryClampPerDay;
+                }
+            }
+
+            cumContrib += phaseContrib;
+            chunk      -= phaseChunkCost;
+            clamp      += phaseClampGain;
+            clamp      -= phaseClampCost;
+
+            const chunkShort = chunk < 0;
+            const clampShort = clamp < 0;
+            if (chunkShort) chunkShortWarning = true;
+            if (clampShort) clampShortWarning = true;
+
+            timeline.push({
+                key:         phase.key,
+                label:       phase.label,
+                isBattle,
+                phaseHellName,
+                targetRuns,
+                phaseContrib,
+                cumContrib,
+                chunk:       Math.max(chunk, 0),  // 表示は0以下を赤で示す
+                chunkRaw:    chunk,
+                clamp:       Math.max(clamp, 0),
+                clampRaw:    clamp,
+                chunkShort,
+                clampShort,
+                isGoalReached: cumContrib >= target && target > 0
+            });
+        });
+
+        return { timeline, chunkShortWarning, clampShortWarning };
     }
 
     // ===== レンダリング =====
@@ -598,6 +774,111 @@
         html += '</div>';
         html += '</div>'; // accordion-body end
 
+        // ===== タイムライン表示 =====
+        const tl = calcTimeline(s);
+        const todayData = tl.timeline.find(p => p.key === todayPhase);
+
+        html += '<div class="card" style="margin-top:16px;">';
+        html += '<h3 class="section-heading">📅 フェーズ別 タイムライン</h3>';
+
+        // 今日フェーズ選択ボタン
+        html += '<div style="margin-bottom:14px;">';
+        html += '<div style="font-size:12px;font-weight:bold;color:#94a3b8;margin-bottom:6px;">今日はどのフェーズですか？</div>';
+        html += '<div style="display:flex;flex-wrap:wrap;gap:6px;">';
+        const phaseLabels = [
+            {key:'pre1',label:'予選1日目'},{key:'pre2',label:'予選2日目'},
+            {key:'interval',label:'インターバル'},
+            {key:'b1',label:'本戦1日目'},{key:'b2',label:'本戦2日目'},
+            {key:'b3',label:'本戦3日目'},{key:'b4',label:'本戦4日目'}
+        ];
+        phaseLabels.forEach(function(p) {
+            const isToday = p.key === todayPhase;
+            html += '<button class="preset-btn' + (isToday ? ' active' : '') + '" data-today-phase="' + p.key + '">' + p.label + '</button>';
+        });
+        html += '</div></div>';
+
+        // 今日の目標カード
+        if (todayData) {
+            const todayRemain = Math.max(0, target - todayData.cumContrib);
+            const todayPct = target > 0 ? Math.min(100, Math.round(todayData.cumContrib / target * 100)) : 0;
+            html += '<div style="background:#0a1628;border:1px solid #3b82f6;border-radius:8px;padding:14px;margin-bottom:14px;">';
+            html += '<div style="font-size:13px;font-weight:bold;color:#93c5fd;margin-bottom:10px;">📌 ' + escapeHtml(todayData.label) + ' 終了時点の目標</div>';
+            html += '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;">';
+
+            // 目標周回数
+            html += '<div style="text-align:center;">';
+            html += '<div style="font-size:11px;color:#64748b;margin-bottom:4px;">目標周回数</div>';
+            html += '<div style="font-size:20px;font-weight:bold;color:#fff;">' + fmt(todayData.targetRuns) + '<span style="font-size:12px;color:#64748b;"> 周</span></div>';
+            html += '<div style="font-size:11px;color:#94a3b8;margin-top:2px;">' + escapeHtml(todayData.phaseHellName) + '</div>';
+            html += '</div>';
+
+            // このフェーズ終了時の累計貢献度
+            html += '<div style="text-align:center;">';
+            html += '<div style="font-size:11px;color:#64748b;margin-bottom:4px;">フェーズ終了時 累計貢献度</div>';
+            html += '<div style="font-size:20px;font-weight:bold;color:#10b981;">' + fmtOku(todayData.cumContrib) + '</div>';
+            html += '<div style="font-size:11px;color:#94a3b8;margin-top:2px;">達成率 ' + todayPct + '%</div>';
+            html += '</div>';
+
+            // 残り目標貢献度
+            html += '<div style="text-align:center;">';
+            html += '<div style="font-size:11px;color:#64748b;margin-bottom:4px;">残り目標貢献度</div>';
+            html += '<div style="font-size:20px;font-weight:bold;' + (todayRemain > 0 ? 'color:#ef4444;' : 'color:#34d399;') + '">' + (todayRemain > 0 ? fmtOku(todayRemain) : '達成！') + '</div>';
+            html += '<div style="font-size:11px;color:#94a3b8;margin-top:2px;">目標: ' + fmtOku(target) + '</div>';
+            html += '</div>';
+
+            html += '</div></div>';
+        }
+
+        // タイムライン全体テーブル
+        html += '<div style="overflow-x:auto;">';
+        html += '<table><thead><tr>';
+        html += '<th>フェーズ</th>';
+        html += '<th>主な行動</th>';
+        html += '<th>累計貢献度</th>';
+        html += '<th>所持通常肉</th>';
+        html += '<th>所持デカ肉</th>';
+        html += '</tr></thead><tbody>';
+
+        tl.timeline.forEach(function(row) {
+            const isToday = row.key === todayPhase;
+            const isShort = row.chunkShort || row.clampShort;
+            const rowStyle = isToday
+                ? 'background-color:#0d2444;border-left:3px solid #3b82f6;'
+                : (isShort ? 'background-color:#2d0a0a;' : '');
+
+            const chunkTd = row.chunkRaw < 0
+                ? '<td style="color:#ef4444;font-weight:bold;">⚠️ ' + fmt(row.chunkRaw) + ' 個</td>'
+                : '<td style="color:#38bdf8;">' + fmt(row.chunk) + ' 個</td>';
+            const clampTd = row.clampRaw < 0
+                ? '<td style="color:#ef4444;font-weight:bold;">⚠️ ' + fmt(row.clampRaw) + ' 個</td>'
+                : '<td style="color:#a78bfa;">' + fmt(row.clamp) + ' 個</td>';
+
+            const goalReachedBadge = row.isGoalReached
+                ? ' <span style="font-size:11px;background:#064e3b;color:#34d399;padding:2px 6px;border-radius:4px;">目標達成</span>'
+                : '';
+
+            html += '<tr style="' + rowStyle + '">'
+                + '<td><strong' + (isToday ? ' style="color:#93c5fd;"' : '') + '>' + escapeHtml(row.label) + '</strong>'
+                + (isToday ? ' <span style="font-size:10px;background:#1e40af;color:#fff;padding:1px 5px;border-radius:3px;">今日</span>' : '')
+                + '</td>'
+                + '<td style="font-size:12px;color:#94a3b8;">' + escapeHtml(row.phaseHellName) + '</td>'
+                + '<td>' + fmtOku(row.cumContrib) + goalReachedBadge + '</td>'
+                + chunkTd
+                + clampTd
+                + '</tr>';
+        });
+
+        html += '</tbody></table></div>';
+
+        if (tl.chunkShortWarning) {
+            html += '<div class="alert-warn" style="margin-top:10px;">⚠️ 通常肉がショートするフェーズがあります。EX+周回での補填か、周回数を調整してください。</div>';
+        }
+        if (tl.clampShortWarning) {
+            html += '<div class="alert-warn" style="margin-top:6px;">⚠️ デカ肉がショートするフェーズがあります。250HELLの周回数を見直してください。</div>';
+        }
+
+        html += '</div>'; // card end
+
         // ===== HELL逆算テーブル =====
         html += '<div class="card" style="margin-top:16px;">';
         html += '<h3 class="section-heading">🎯 残り貢献度からの必要周回数・お肉の計算</h3>';
@@ -709,6 +990,16 @@
         const chkDel = document.getElementById('chk-delivery');
         if (chkDel) chkDel.addEventListener('change', () => updateSettings({ dailyDelivery: chkDel.checked }));
         bi('inp-deldays', 'deliveryDays', Number);
+
+        // 今日フェーズ選択
+        document.querySelectorAll('[data-today-phase]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                todayPhase = btn.getAttribute('data-today-phase');
+                const scrollY = window.scrollY;
+                render();
+                requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, scrollY)));
+            });
+        });
 
         // プリセット目標
         document.querySelectorAll('[data-preset-target]').forEach(btn => {
